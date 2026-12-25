@@ -1,0 +1,78 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>PEREGON — проверка Firebase</title><style>
+*{box-sizing:border-box}body{margin:0;background:#061b30;color:#f5fbff;font-family:system-ui,sans-serif;line-height:1.55}main{max-width:640px;margin:auto;padding:20px}section{border:1px solid #265d89;border-radius:16px;background:#0b2947;padding:18px;margin:12px 0}h1{font-size:28px;margin:6px 0}small,.hint{color:#7edbd8}button{background:linear-gradient(#1589d6,#065387);color:white;width:100%;margin:7px 0;border:1px solid #4ea5ec;border-radius:10px;padding:12px;font-size:16px;font-weight:bold}button:disabled{opacity:.5}#result{white-space:pre-wrap;overflow-wrap:anywhere}#out{background:#19344a}a{color:#8fddff}
+</style></head><body><main><h1>PEREGON</h1><p class="hint">Проверка существующего журнала • только чтение</p><section><p>Войди через тот же аккаунт Google, который используешь в Android. Эта страница не создаёт новый журнал, не загружает изменения и не заменяет записи на телефоне.</p><p id="external" hidden>Google-вход необходимо открыть в обычном браузере Chrome, Edge или Safari, а не внутри Telegram.</p><button id="login" disabled>Войти через Google</button><button id="out" hidden>Выйти</button><p id="status">Подготовка подключения…</p></section><section id="summary" hidden><h2>Существующий журнал</h2><div id="result"></div></section><small>Проверка не сохраняет сессию после закрытия страницы и не импортирует данные в тестовый журнал.</small></main>
+<script type="module">
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
+import {getAuth,GoogleAuthProvider,signInWithPopup,setPersistence,inMemoryPersistence,signOut} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
+import {getFirestore,doc,getDocFromServer} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
+// Android AccountStore schema 1. Read-only inspection; no writes to the original.
+const GROUPS=['yavka_work_log_v1','rail_calendar_v4','yavka_salary_params_v1','yavka_routes_v20','profile_alerts_v1','profile'];
+const MAX_COMPRESSED=950000, MAX_RAW=32*1024*1024;
+const plain=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+const assert=(ok,message)=>{if(!ok)throw new Error(message)};
+const get=(g,k,type,d)=>{if(!Object.hasOwn(g,k))return d;const p=g[k];assert(p[0]===type,'Неподдерживаемый тип поля: '+k);return p[1]};
+function num(x,lo=0,hi=Number.MAX_SAFE_INTEGER){assert(Number.isSafeInteger(x)&&x>=lo&&x<=hi,'Недопустимое числовое значение');return x}
+const accMonth=trip=>{
+  const end=trip.isThroughSleep&&trip.endMillis2>trip.startMillis2?trip.endMillis2:trip.endMillis1>trip.startMillis1?trip.endMillis1:trip.startMillis1;
+  num(end,1);
+  const local=new Date(end+3*3600000);
+  assert(!Number.isNaN(local.valueOf()),'Ошибка даты');
+  return local.toISOString().slice(0,7);
+};
+async function decodeSnapshot(bytes){
+  assert(bytes instanceof Uint8Array&&bytes.byteLength<=MAX_COMPRESSED,'Неверный размер копии');
+  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const reader=stream.getReader();const parts=[];let total=0;
+  try {while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;assert(total<=MAX_RAW,'Копия слишком большая');parts.push(value)}} finally {await reader.cancel().catch(()=>{})}
+  const out=new Uint8Array(total);let offset=0;for(const p of parts){out.set(p,offset);offset+=p.length}
+  const root=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(out));
+  assert(plain(root)&&root.schema===1,'Неизвестная версия копии Android');
+  for(const name of GROUPS){assert(plain(root[name]),'Нет группы '+name);for(const pair of Object.values(root[name]))assert(Array.isArray(pair)&&pair.length===2&&['s','b','i','l','f'].includes(pair[0])&&typeof pair[1]==='string','Ошибка формата группы '+name)}
+  return root;
+}
+function summarize(root){
+  const g=root.yavka_work_log_v1;
+  const arr=JSON.parse(get(g,'shifts_json','s','[]'));
+  assert(Array.isArray(arr),'Некорректный журнал поездок');
+  const byMonth=new Map(), ids=new Set();
+  for(const t of arr){
+    assert(plain(t)&&typeof t.id==='string'&&t.id.length<=128&&!ids.has(t.id),'Некорректный или дублированный ID поездки');ids.add(t.id);
+    const k=accMonth(t), w=num(t.totalWorkMinutes), p=num(t.passengerMinutes), night=num(t.nightWorkMinutes);
+    num(t.startMillis1,1);
+    const row=byMonth.get(k)||{month:k,trips:0,workMinutes:0,nightMinutes:0,passengerMinutes:0};
+    row.trips++;row.workMinutes+=w+p;row.nightMinutes+=night;row.passengerMinutes+=p;byMonth.set(k,row);
+  }
+  const cal=root.rail_calendar_v4, salary=root.yavka_salary_params_v1;
+  return {tripCount:arr.length,months:[...byMonth.values()].sort((a,b)=>b.month.localeCompare(a.month)),calendarMarks:Object.keys(cal).filter(x=>/^day_\d+_\d+_\d+$/.test(x)).length,salaryParameterCount:Object.keys(salary).length,profileName:get(root.profile,'fullName','s','')};
+}
+
+const cfg={"apiKey": "AIzaSyCu22BO25Y3ie63ELBt0I8OZ3jpTEWKMHo", "authDomain": "yavka-bch.firebaseapp.com", "projectId": "yavka-bch", "appId": "1:227680307753:web:25592a1f05eb9801746a38", "storageBucket": "yavka-bch.firebasestorage.app", "messagingSenderId": "227680307753", "measurementId": "G-08ECN6MRWD"};
+const el=id=>document.getElementById(id);const status=s=>el('status').textContent=s;
+let auth,db;const clear=()=>{el('result').textContent='';el('summary').hidden=true};
+const fmt=v=>Math.floor(v/60)+' ч '+String(v%60).padStart(2,'0')+' м';
+async function inspect(user){
+  const key=user.uid;
+  const link=await getDocFromServer(doc(db,'peregonLinks',key));
+  const owner=link.exists()?link.data().owner:key;
+  if(typeof owner!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(owner))throw Error('Некорректная привязка. Обратитесь к администратору.');
+  const account=await getDocFromServer(doc(db,'peregonAccounts',owner));
+  if(!account.exists())throw Error('У этого Google-аккаунта нет существующего журнала. Выйди и выбери другой аккаунт.');
+  if(account.data().blocked===true)throw Error('Доступ к журналу закрыт.');
+  const snap=await getDocFromServer(doc(db,'peregonAccounts',owner,'private','state'));
+  if(!snap.exists())throw Error('Нет облачной копии. Открой Android и выполни синхронизацию.');
+  const bytes=snap.data().data;
+  if(!bytes||typeof bytes.toUint8Array!=='function')throw Error('Некорректный формат облачной копии.');
+  const root=await decodeSnapshot(bytes.toUint8Array());const s=summarize(root);
+  if(auth.currentUser?.uid!==key)return;
+  el('result').textContent=[s.profileName?'Профиль: '+s.profileName:'Профиль найден',link.exists()?'Прежний журнал связан с Google':'Журнал Google найден','Всего поездок: '+s.tripCount,'Отметок календаря: '+s.calendarMarks,'Параметров зарплаты: '+s.salaryParameterCount,...s.months.slice(0,12).map(m=>m.month+' · '+m.trips+' поездок · '+fmt(m.workMinutes))].join('\n');
+  el('summary').hidden=false;status('Проверено: облачная копия прочитана. Никаких изменений в базе.');
+}
+try{
+  if(!cfg.projectId||!cfg.appId)throw Error('Конфигурация Firebase ещё не задана.');
+  const app=initializeApp(cfg);auth=getAuth(app);db=getFirestore(app);
+  await setPersistence(auth,inMemoryPersistence);
+  if(window.Telegram?.WebApp?.initData||/Telegram/i.test(navigator.userAgent)){el('external').hidden=false;status('Открой эту ссылку в обычном браузере.')}else{el('login').disabled=false;status('Готово к проверке.');}
+}catch(e){status('Подключение не настроено. '+e.message)}
+el('login').onclick=async()=>{el('login').disabled=true;clear();try{status('Вход через Google…');const provider=new GoogleAuthProvider();provider.setCustomParameters({prompt:'select_account'});const cred=await signInWithPopup(auth,provider);el('out').hidden=false;await inspect(cred.user)}catch(e){status('Не удалось проверить журнал: '+(e.code||e.message))}finally{el('login').disabled=false}};
+el('out').onclick=async()=>{if(auth)await signOut(auth);clear();el('out').hidden=true;status('Вы вышли.');};
+</script></body></html>
