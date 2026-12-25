@@ -1,0 +1,79 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>PEREGON — вход Telegram</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>*{box-sizing:border-box}body{margin:0;background:#061b30;color:#f5fbff;font-family:system-ui,sans-serif;line-height:1.55}main{max-width:640px;margin:auto;padding:20px}section{border:1px solid #265d89;border-radius:16px;background:#0b2947;padding:18px;margin:12px 0}h1{font-size:28px;margin:6px 0}small,.hint{color:#7edbd8}button{background:linear-gradient(#1589d6,#065387);color:white;width:100%;margin:7px 0;border:1px solid #4ea5ec;border-radius:10px;padding:12px;font-size:16px;font-weight:bold}button:disabled{opacity:.5}.secondary{background:#19344a}#result{white-space:pre-wrap;overflow-wrap:anywhere}[hidden]{display:none!important}</style></head>
+<body><main><h1>PEREGON</h1><p class="hint">Вход через Telegram • тест доступа, только чтение</p>
+<section><p id="status">Проверяем вход…</p><button id="start" hidden>Привязать существующий Google-аккаунт</button><p id="code" hidden></p><button id="browser" hidden>Открыть Google в браузере</button><button id="check" hidden>Проверить подтверждение</button><button id="confirm" hidden>Завершить привязку</button><button id="refresh" hidden>Обновить журнал</button><button id="unlink" class="secondary" hidden>Отвязать Telegram</button></section>
+<section id="summary" hidden><h2>Существующий журнал</h2><p id="result"></p></section>
+<small>Тест не меняет Android-журнал и не записывает данные. При отвязке журнал не удаляется. Для обычной тестовой версии открывай прежнюю кнопку Mini App после возврата её адреса.</small></main>
+<script type="module">
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
+import {getAuth,signInWithCustomToken,setPersistence,inMemoryPersistence,signOut} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
+import {getFirestore,doc,getDocFromServer} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
+// Android AccountStore schema 1. Read-only inspection; no writes to the original.
+const GROUPS=['yavka_work_log_v1','rail_calendar_v4','yavka_salary_params_v1','yavka_routes_v20','profile_alerts_v1','profile'];
+const MAX_COMPRESSED=950000, MAX_RAW=32*1024*1024;
+const plain=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+const assert=(ok,message)=>{if(!ok)throw new Error(message)};
+const get=(g,k,type,d)=>{if(!Object.hasOwn(g,k))return d;const p=g[k];assert(p[0]===type,'Неподдерживаемый тип поля: '+k);return p[1]};
+function num(x,lo=0,hi=Number.MAX_SAFE_INTEGER){assert(Number.isSafeInteger(x)&&x>=lo&&x<=hi,'Недопустимое числовое значение');return x}
+const accMonth=trip=>{
+  const end=trip.isThroughSleep&&trip.endMillis2>trip.startMillis2?trip.endMillis2:trip.endMillis1>trip.startMillis1?trip.endMillis1:trip.startMillis1;
+  num(end,1);
+  const local=new Date(end+3*3600000);
+  assert(!Number.isNaN(local.valueOf()),'Ошибка даты');
+  return local.toISOString().slice(0,7);
+};
+async function decodeSnapshot(bytes){
+  assert(bytes instanceof Uint8Array&&bytes.byteLength<=MAX_COMPRESSED,'Неверный размер копии');
+  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const reader=stream.getReader();const parts=[];let total=0;
+  try {while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;assert(total<=MAX_RAW,'Копия слишком большая');parts.push(value)}} finally {await reader.cancel().catch(()=>{})}
+  const out=new Uint8Array(total);let offset=0;for(const p of parts){out.set(p,offset);offset+=p.length}
+  const root=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(out));
+  assert(plain(root)&&root.schema===1,'Неизвестная версия копии Android');
+  for(const name of GROUPS){assert(plain(root[name]),'Нет группы '+name);for(const pair of Object.values(root[name]))assert(Array.isArray(pair)&&pair.length===2&&['s','b','i','l','f'].includes(pair[0])&&typeof pair[1]==='string','Ошибка формата группы '+name)}
+  return root;
+}
+function summarize(root){
+  const g=root.yavka_work_log_v1;
+  const arr=JSON.parse(get(g,'shifts_json','s','[]'));
+  assert(Array.isArray(arr),'Некорректный журнал поездок');
+  const byMonth=new Map(), ids=new Set();
+  for(const t of arr){
+    assert(plain(t)&&typeof t.id==='string'&&t.id.length<=128&&!ids.has(t.id),'Некорректный или дублированный ID поездки');ids.add(t.id);
+    const k=accMonth(t), w=num(t.totalWorkMinutes), p=num(t.passengerMinutes), night=num(t.nightWorkMinutes);
+    num(t.startMillis1,1);
+    const row=byMonth.get(k)||{month:k,trips:0,workMinutes:0,nightMinutes:0,passengerMinutes:0};
+    row.trips++;row.workMinutes+=w+p;row.nightMinutes+=night;row.passengerMinutes+=p;byMonth.set(k,row);
+  }
+  const cal=root.rail_calendar_v4, salary=root.yavka_salary_params_v1;
+  return {tripCount:arr.length,months:[...byMonth.values()].sort((a,b)=>b.month.localeCompare(a.month)),calendarMarks:Object.keys(cal).filter(x=>/^day_\d+_\d+_\d+$/.test(x)).length,salaryParameterCount:Object.keys(salary).length,profileName:get(root.profile,'fullName','s','')};
+}
+
+const cfg={"apiKey": "AIzaSyCu22BO25Y3ie63ELBt0I8OZ3jpTEWKMHo", "authDomain": "yavka-bch.firebaseapp.com", "projectId": "yavka-bch", "storageBucket": "yavka-bch.firebasestorage.app", "messagingSenderId": "227680307753", "appId": "1:227680307753:web:25592a1f05eb9801746a38", "measurementId": "G-08ECN6MRWD"}, endpoint="https://peregon-auth.shimpa-ucoz.workers.dev",tg=window.Telegram?.WebApp;
+const el=id=>document.getElementById(id),status=s=>el('status').textContent=s;
+let auth,db,pair;const toggle=(id,on)=>el(id).hidden=!on;
+const api=async(path,body={})=>{const r=await fetch(endpoint+path,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',credentials:'omit',body:JSON.stringify({...body,initData:tg?.initData||''})});const j=await r.json();if(!r.ok)throw Error(j.error||'Ошибка сервера');return j};
+const fmt=v=>Math.floor(v/60)+' ч '+String(v%60).padStart(2,'0')+' м';
+const clear=()=>{el('result').textContent='';toggle('summary',false)};
+const clearPair=()=>{pair=null;for(const id of ['browser','check','confirm','code'])toggle(id,false)};
+async function inspect(){
+ clear();const uid=auth.currentUser?.uid;if(!uid)throw Error('Войди через Telegram заново.');
+ const link=await getDocFromServer(doc(db,'peregonLinks',uid));const owner=link.exists()?link.data().owner:uid;
+ if(typeof owner!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(owner))throw Error('Некорректная привязка');
+ const a=await getDocFromServer(doc(db,'peregonAccounts',owner));if(!a.exists()||a.data().blocked===true)throw Error('Журнал недоступен');
+ const snap=await getDocFromServer(doc(db,'peregonAccounts',owner,'private','state'));
+ if(!snap.exists())throw Error('Облачная копия отсутствует.');
+ const s=summarize(await decodeSnapshot(snap.data().data.toUint8Array()));if(auth.currentUser?.uid!==uid)return;
+ el('result').textContent=[s.profileName?'Профиль: '+s.profileName:'Профиль найден','Поездок: '+s.tripCount,'Отметок календаря: '+s.calendarMarks,'Параметров зарплаты: '+s.salaryParameterCount,...s.months.slice(0,12).map(m=>m.month+' · '+m.trips+' поездок · '+fmt(m.workMinutes))].join('\n');
+ toggle('summary',true);status('Журнал успешно открыт через Telegram. Только чтение.');
+}
+async function logged(token){requireToken(token);await signInWithCustomToken(auth,token);clearPair();toggle('start',false);toggle('unlink',true);toggle('refresh',true);await inspect()}
+function requireToken(v){if(typeof v!=='string'||!v)throw Error('Сервер не выдал подтверждение входа')}
+async function login(){const r=await api('/login');if(r.linked)await logged(r.token);else{toggle('start',true);status('Telegram подтверждён: '+r.telegram+'. Свяжи его с существующим Google-журналом.')}}
+try{if(!tg?.initData)throw Error('Открой эту страницу через кнопку бота PEREGON в Telegram.');tg.ready();tg.expand();const a=initializeApp(cfg);auth=getAuth(a);db=getFirestore(a);await setPersistence(auth,inMemoryPersistence);await login()}catch(e){status(e.code||e.message);if(tg?.initData)toggle('unlink',true)}
+el('start').onclick=async()=>{el('start').disabled=true;try{pair=await api('/start');el('code').textContent='Код проверки: '+pair.code+'. Сверь его в браузере.';for(const id of ['browser','check','code'])toggle(id,true);status('Открой браузер и войди в существующий Google-аккаунт.')}catch(e){status(e.message)}finally{el('start').disabled=false}};
+el('browser').onclick=()=>{if(pair)tg.openLink(pair.url)};
+el('check').onclick=async()=>{try{if(!pair)throw Error('Начни привязку заново.');const r=await api('/status',{mini:pair.mini});toggle('confirm',r.approved);status(r.approved?'Google подтверждён: '+r.maskedGoogle+'. Если это твой аккаунт, заверши привязку.':'Подтверждение пока не получено.')}catch(e){status(e.message)}};
+el('confirm').onclick=async()=>{if(!pair)return;el('confirm').disabled=true;try{await logged((await api('/confirm',{mini:pair.mini,confirm:true})).token)}catch(e){status(e.code||e.message)}finally{el('confirm').disabled=false}};
+el('refresh').onclick=async()=>{try{await inspect()}catch(e){status(e.code||e.message)}};
+el('unlink').onclick=async()=>{if(!confirm('Отвязать Telegram от журнала? Сам журнал не изменится.'))return;try{await api('/unlink',{confirm:true});await signOut(auth);clear();clearPair();toggle('unlink',false);toggle('refresh',false);toggle('start',true);status('Telegram отвязан. Журнал не удалён.')}catch(e){status(e.message)}};
+</script></body></html>
